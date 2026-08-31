@@ -1,6 +1,11 @@
 package com.bookstore.api.controller;
 
+import com.bookstore.api.dto.CreateOrderRequest;
+import com.bookstore.api.dto.OrderItemRequest;
+import com.bookstore.api.entity.Book;
 import com.bookstore.api.entity.Order;
+import com.bookstore.api.entity.OrderItem;
+import com.bookstore.api.repository.BookRepository;
 import com.bookstore.api.repository.OrderRepository;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -10,48 +15,121 @@ import org.springframework.web.bind.annotation.*;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
-import java.util.Set;
 
 @RestController
 @RequestMapping("/api/orders")
 public class OrderController {
 
     private final OrderRepository orderRepository;
+    private final BookRepository bookRepository;
 
-    private static final Set<String> VALID_STATUSES = Set.of(
-            "PLACED",
-            "CONFIRMED",
-            "SHIPPED",
-            "DELIVERED",
-            "CANCELLED"
-    );
+    public OrderController(
+            OrderRepository orderRepository,
+            BookRepository bookRepository) {
 
-    public OrderController(OrderRepository orderRepository) {
         this.orderRepository = orderRepository;
+        this.bookRepository = bookRepository;
     }
 
-    // CUSTOMER: Place a new order
+    // =========================
+    // CUSTOMER - PLACE ORDER
+    // =========================
+
     @PostMapping
     @PreAuthorize("hasRole('CUSTOMER')")
-    public ResponseEntity<Order> createOrder(@RequestBody Order order) {
+    public ResponseEntity<?> createOrder(
+            @RequestBody CreateOrderRequest request) {
 
+        if (request.getCustomerEmail() == null ||
+                request.getCustomerEmail().isBlank()) {
+
+            return ResponseEntity
+                    .badRequest()
+                    .body("Customer email is required");
+        }
+
+        if (request.getItems() == null ||
+                request.getItems().isEmpty()) {
+
+            return ResponseEntity
+                    .badRequest()
+                    .body("Order must contain at least one book");
+        }
+
+        Order order = new Order();
+
+        order.setCustomerEmail(request.getCustomerEmail());
         order.setOrderDate(LocalDateTime.now());
+        order.setStatus("PLACED");
+        order.setTotalAmount(BigDecimal.ZERO);
 
-        if (order.getStatus() == null || order.getStatus().isBlank()) {
-            order.setStatus("PLACED");
-        } else {
-            String status = order.getStatus().toUpperCase();
+        BigDecimal orderTotal = BigDecimal.ZERO;
 
-            if (!VALID_STATUSES.contains(status)) {
-                return ResponseEntity.badRequest().build();
+        for (OrderItemRequest itemRequest : request.getItems()) {
+
+            if (itemRequest.getBookId() == null) {
+
+                return ResponseEntity
+                        .badRequest()
+                        .body("Book ID is required");
             }
 
-            order.setStatus(status);
+            if (itemRequest.getQuantity() == null ||
+                    itemRequest.getQuantity() <= 0) {
+
+                return ResponseEntity
+                        .badRequest()
+                        .body("Quantity must be greater than zero");
+            }
+
+            Book book = bookRepository
+                    .findById(itemRequest.getBookId())
+                    .orElse(null);
+
+            if (book == null) {
+
+                return ResponseEntity
+                        .status(HttpStatus.NOT_FOUND)
+                        .body("Book not found with ID: "
+                                + itemRequest.getBookId());
+            }
+
+            if (book.getStockQuantity() <
+                    itemRequest.getQuantity()) {
+
+                return ResponseEntity
+                        .status(HttpStatus.BAD_REQUEST)
+                        .body("Insufficient stock for book: "
+                                + book.getTitle());
+            }
+
+            BigDecimal itemPrice = book.getPrice();
+
+            BigDecimal itemTotal = itemPrice.multiply(
+                    BigDecimal.valueOf(itemRequest.getQuantity())
+            );
+
+            OrderItem orderItem = new OrderItem();
+
+            orderItem.setBook(book);
+            orderItem.setQuantity(itemRequest.getQuantity());
+            orderItem.setPrice(itemPrice);
+            orderItem.setTotalPrice(itemTotal);
+
+            order.addItem(orderItem);
+
+            orderTotal = orderTotal.add(itemTotal);
+
+            // Reduce stock
+            book.setStockQuantity(
+                    book.getStockQuantity()
+                            - itemRequest.getQuantity()
+            );
+
+            bookRepository.save(book);
         }
 
-        if (order.getTotalAmount() == null) {
-            order.setTotalAmount(BigDecimal.ZERO);
-        }
+        order.setTotalAmount(orderTotal);
 
         Order savedOrder = orderRepository.save(order);
 
@@ -60,24 +138,38 @@ public class OrderController {
                 .body(savedOrder);
     }
 
-    // ADMIN: Get all orders
+    // =========================
+    // ADMIN - GET ALL ORDERS
+    // =========================
+
     @GetMapping
     @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<List<Order>> getAllOrders() {
-        return ResponseEntity.ok(orderRepository.findAll());
+
+        return ResponseEntity.ok(
+                orderRepository.findAll()
+        );
     }
 
-    // ADMIN: Get order by ID
+    // =========================
+    // CUSTOMER / ADMIN
+    // GET ORDER BY ID
+    // =========================
+
     @GetMapping("/{id}")
-    @PreAuthorize("hasRole('ADMIN')")
-    public ResponseEntity<Order> getOrderById(@PathVariable Long id) {
+    @PreAuthorize("hasAnyRole('CUSTOMER', 'ADMIN')")
+    public ResponseEntity<Order> getOrderById(
+            @PathVariable Long id) {
 
         return orderRepository.findById(id)
                 .map(ResponseEntity::ok)
                 .orElse(ResponseEntity.notFound().build());
     }
 
-    // CUSTOMER: Get orders by customer email
+    // =========================
+    // CUSTOMER - OWN ORDERS
+    // =========================
+
     @GetMapping("/customer/{email}")
     @PreAuthorize("hasRole('CUSTOMER')")
     public ResponseEntity<List<Order>> getCustomerOrders(
@@ -88,25 +180,20 @@ public class OrderController {
         );
     }
 
-    // ADMIN: Update order status
+    // =========================
+    // ADMIN - UPDATE STATUS
+    // =========================
+
     @PutMapping("/{id}/status")
     @PreAuthorize("hasRole('ADMIN')")
-    public ResponseEntity<?> updateOrderStatus(
+    public ResponseEntity<Order> updateOrderStatus(
             @PathVariable Long id,
             @RequestParam String status) {
 
-        String normalizedStatus = status.toUpperCase();
-
-        if (!VALID_STATUSES.contains(normalizedStatus)) {
-            return ResponseEntity
-                    .badRequest()
-                    .body("Invalid status. Allowed values: "
-                            + VALID_STATUSES);
-        }
-
         return orderRepository.findById(id)
                 .map(order -> {
-                    order.setStatus(normalizedStatus);
+
+                    order.setStatus(status.toUpperCase());
 
                     return ResponseEntity.ok(
                             orderRepository.save(order)
@@ -115,12 +202,17 @@ public class OrderController {
                 .orElse(ResponseEntity.notFound().build());
     }
 
-    // ADMIN: Delete order
+    // =========================
+    // ADMIN - DELETE ORDER
+    // =========================
+
     @DeleteMapping("/{id}")
     @PreAuthorize("hasRole('ADMIN')")
-    public ResponseEntity<Void> deleteOrder(@PathVariable Long id) {
+    public ResponseEntity<Void> deleteOrder(
+            @PathVariable Long id) {
 
         if (!orderRepository.existsById(id)) {
+
             return ResponseEntity.notFound().build();
         }
 

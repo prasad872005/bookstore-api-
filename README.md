@@ -1240,7 +1240,8 @@ CRUD Operations
 
 Backend Development
 
-```
+## 📚 Project Documentation
 
+[View/Download Bookstore Management System Documentation](./BOOKSTORE%20MANAGEMENT%20SYSTEM.pdf)
 
 
